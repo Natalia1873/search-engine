@@ -12,7 +12,7 @@ import java.util.List;
 @Data
 @NoArgsConstructor
 @Entity
-@Table(name="lemma", indexes = {@Index(name="idx_lemma_lemma",columnList = "lemma")})
+@Table(name="lemma", indexes = {@javax.persistence.Index(name="idx_lemma_lemma",columnList = "lemma")})
 public class Lemma {
 
     @Id
@@ -23,7 +23,7 @@ public class Lemma {
     @JoinColumn(name="site_id", nullable = false)
     private Site site;
 
-    @Column(columnDefinition = "VARCHAR(255", nullable = false)
+    @Column(columnDefinition = "VARCHAR(255)", nullable = false)
     private String lemma;
 
     @Column(nullable = false)

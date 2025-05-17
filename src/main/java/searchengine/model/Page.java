@@ -12,7 +12,7 @@ import java.util.List;
 @Data
 @NoArgsConstructor
 @Entity
-@Table(name="page", indexes = {@javax.persistence.Index(name = "idx_page_path", columnList = "path(255)")})
+@Table(name="page")
 public class Page {
 
     @Id

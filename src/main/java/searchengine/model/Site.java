@@ -4,7 +4,8 @@ import lombok.Data;
 import lombok.EqualsAndHashCode;
 import lombok.NoArgsConstructor;
 import lombok.ToString;
-import org.springframework.data.domain.Page;
+import searchengine.model.Page;
+
 
 import javax.persistence.*;
 import java.time.LocalDateTime;

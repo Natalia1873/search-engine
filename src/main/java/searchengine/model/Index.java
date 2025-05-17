@@ -9,7 +9,7 @@ import javax.persistence.*;
 @Data
 @NoArgsConstructor
 @Entity
-@Table(name = "index", indexes = {
+@Table(name = "search_index", indexes = {
         @javax.persistence.Index(name="idx_index_page_id", columnList = "page_id"),
         @javax.persistence.Index(name="idx_index_lemma_id", columnList = "lemma_id")
 })

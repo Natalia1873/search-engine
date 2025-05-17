@@ -12,8 +12,8 @@ server:
 
 spring:
   datasource:
-    username: user
-    password: pass
+    username: root
+    password: Mataro777
     url: jdbc:mysql://localhost:3306/search_engine?useSSL=false&requireSSL=false&allowPublicKeyRetrieval=true
   jpa:
     properties:
@@ -22,3 +22,5 @@ spring:
     hibernate:
       ddl-auto: update
     show-sql: true
+    defer-datasource-initialization: true
+  sql.init.mode: always
