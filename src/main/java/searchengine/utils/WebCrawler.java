@@ -62,6 +62,13 @@ public class WebCrawler {
 
         try{
             String startUrl = site.getUrl();
+
+            // Проверяем доступность сайта перед запуском ForkJoinPool
+            Document rootDoc = fetchPage(startUrl);
+            if (rootDoc == null) {
+                throw new IOException("Сайт недоступен: " + startUrl);
+            }
+
             PageCrawlerTask task = new PageCrawlerTask(startUrl, null);
             forkJoinPool.invoke(task);
 
@@ -75,7 +82,7 @@ public class WebCrawler {
         }catch (Exception e){
             log.error("Ошибка при обходе сайта {}: {}", site.getUrl(), e.getMessage(), e);
             site.setStatus(Status.FAILED);
-            site.setLastError(e.getMessage());
+            site.setLastError("Ошибка индексации: " + e.getMessage());
         } finally {
             site.setStatusTime(LocalDateTime.now());
             siteRepository.save(site);
@@ -130,10 +137,9 @@ public class WebCrawler {
 
                 Thread.sleep(SLEEP_TIME_MS);
 
-
                 Document doc = fetchPage(url);
                 if (doc == null) {
-                    return;
+                    throw new IOException("Не удалось загрузить страницу: " + url); // Выбрасываем исключение
                 }
 
 
@@ -156,11 +162,15 @@ public class WebCrawler {
                 }
             } catch (Exception e) {
                 log.error("Ошибка при обработке страницы {}: {}", url, e.getMessage(), e);
+
+                if (parentUrl == null) { // Если это корневая страница сайта
+                    throw new RuntimeException("Ошибка при индексации сайта: " + e.getMessage(), e);
+                }
             }
         }
     }
 
-    private Document fetchPage(String url) {
+    private Document fetchPage(String url) throws IOException {
         try {
             return Jsoup.connect(url)
                     .userAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36")
@@ -168,7 +178,7 @@ public class WebCrawler {
                     .get();
         } catch (IOException e) {
             log.error("Ошибка при загрузке страницы {}: {}", url, e.getMessage());
-            return null;
+            throw e; // Перебрасываем исключение
         }
     }
 

@@ -3,6 +3,7 @@ package searchengine.services;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import searchengine.config.Site;
 import searchengine.config.SitesList;
 import searchengine.model.Page;
@@ -23,6 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 @Service
 @Slf4j
+@Transactional
 public class IndexingServiceImpl implements IndexingService {
 
     private final SiteRepository siteRepository;
@@ -49,7 +51,7 @@ public class IndexingServiceImpl implements IndexingService {
         if (indexingInProgress.get()) {
             return true;
         }
-        return siteRepository.findByStatus(Status.INDEXED).size() > 0;
+        return siteRepository.findByStatus(Status.INDEXING).size() > 0;
     }
 
     public void startIndexing() throws Exception {
@@ -85,7 +87,7 @@ public class IndexingServiceImpl implements IndexingService {
                     site.setName(configSite.getName());
                 }
 
-                site.setStatus(Status.INDEXED);
+                site.setStatus(Status.INDEXING);
                 site.setStatusTime(LocalDateTime.now());
 
                 final searchengine.model.Site savedSite = siteRepository.save(site);
@@ -173,7 +175,7 @@ public class IndexingServiceImpl implements IndexingService {
             site = new searchengine.model.Site();
             site.setUrl(configSite.getUrl());
             site.setName(configSite.getName());
-            site.setStatus(Status.INDEXED);
+            site.setStatus(Status.INDEXING);
             site.setStatusTime(LocalDateTime.now());
             site = siteRepository.save(site);
             isNewSite = true;
