@@ -12,7 +12,7 @@ import java.util.List;
 @Data
 @NoArgsConstructor
 @Entity
-@Table(name="page")
+@Table(name="page", indexes = {@javax.persistence.Index(name = "path_index", columnList = "path")})
 public class Page {
 
     @Id
@@ -23,7 +23,7 @@ public class Page {
     @JoinColumn(name="site_id", nullable = false)
     private Site site;
 
-    @Column(columnDefinition = "TEXT", nullable = false)
+    @Column(name="path", columnDefinition = "VARCHAR(500)", nullable = false)
     private String path;
 
     @Column(nullable = false)
