@@ -30,11 +30,11 @@ public class ApiController {
     }
 
     @GetMapping("/startIndexing")
-    public ResponseEntity<Map<String, Object>> startIndexing(){
+    public ResponseEntity<Map<String, Object>> startIndexing() {
         Map<String, Object> response = new HashMap<>();
 
-        try{
-            if(indexingService.isIndexingInProgress()){
+        try {
+            if (indexingService.isIndexingInProgress()) {
                 response.put("result", false);
                 response.put("error", "Индексация уже запущена");
                 return ResponseEntity.ok(response);
@@ -44,10 +44,33 @@ public class ApiController {
             response.put("result", true);
             return ResponseEntity.ok(response);
 
-        }catch (Exception e){
+        } catch (Exception e) {
             response.put("result", false);
             response.put("error", e.getMessage());
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(response);
         }
     }
+
+    @GetMapping("/stopIndexing")
+    public ResponseEntity<Map<String,Object>> stopIndexing(){
+        Map<String, Object> response = new HashMap<>();
+
+        try{
+            if (!indexingService.isIndexingInProgress()) {
+                response.put("result", false);
+                response.put("error", "Индексация не запущена");
+                return  ResponseEntity.ok(response);
+            }
+            indexingService.stopIndexing();
+            response.put("result", true);
+            return ResponseEntity.ok(response);
+
+        } catch (Exception e){
+            response.put("result", false);
+            response.put("error", e.getMessage());
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(response);
+
+        }
+    }
+
 }
