@@ -7,6 +7,12 @@ indexing-settings:
       name: RadioMv.Ru
     - url: https://dombulgakova.ru/
       name: DomBulgakova.Ru
+
+crawler:
+  user-agent: "HeliontSearchBot/1.0"
+  referrer: "http://www.google.com"
+  delay-ms: 1000
+
 server:
   port: 8080
 

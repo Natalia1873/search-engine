@@ -3,7 +3,9 @@ package searchengine.services;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import searchengine.config.Site;
 import searchengine.config.SitesList;
 import searchengine.model.Page;
@@ -17,14 +19,11 @@ import searchengine.utils.WebCrawler;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 @Service
 @Slf4j
-@Transactional
 public class IndexingServiceImpl implements IndexingService {
 
     private final SiteRepository siteRepository;
@@ -32,18 +31,25 @@ public class IndexingServiceImpl implements IndexingService {
     private final LemmaRepository lemmaRepository;
     private final IndexRepository indexRepository;
     private final SitesList sitesList;
+    private final PlatformTransactionManager transactionManager;
 
     private final AtomicBoolean indexingInProgress = new AtomicBoolean(false);
     private ExecutorService executorService;
     private final ConcurrentHashMap<String, WebCrawler> webCrawlers = new ConcurrentHashMap<>();
 
     @Autowired
-    public IndexingServiceImpl(SiteRepository siteRepository, PageRepository pageRepository, LemmaRepository lemmaRepository, IndexRepository indexRepository, SitesList sitesList) {
+    public IndexingServiceImpl(SiteRepository siteRepository,
+                               PageRepository pageRepository,
+                               LemmaRepository lemmaRepository,
+                               IndexRepository indexRepository,
+                               SitesList sitesList,
+                               PlatformTransactionManager transactionManager) {
         this.siteRepository = siteRepository;
         this.pageRepository = pageRepository;
         this.lemmaRepository = lemmaRepository;
         this.indexRepository = indexRepository;
         this.sitesList = sitesList;
+        this.transactionManager = transactionManager;
     }
 
     @Override
@@ -51,13 +57,11 @@ public class IndexingServiceImpl implements IndexingService {
         if (indexingInProgress.get()) {
             return true;
         }
-        return siteRepository.findByStatus(Status.INDEXING).size() > 0;
+        // existsByStatus - эффективнее, чем загружать список
+        return siteRepository.existsByStatus(Status.INDEXING);
     }
 
     public void startIndexing() throws Exception {
-        if (isIndexingInProgress()) {
-            throw new Exception("Индексация уже запущена");
-        }
         if (!indexingInProgress.compareAndSet(false, true)) {
             throw new Exception("Индексация уже запущена");
         }
@@ -66,45 +70,41 @@ public class IndexingServiceImpl implements IndexingService {
             log.info("Начало индексации");
 
             List<Site> sites = sitesList.getSites();
+            if (sites == null || sites.isEmpty()) {
+                indexingInProgress.set(false);
+                return;
+            }
 
             executorService = Executors.newFixedThreadPool(sites.size());
 
+            CountDownLatch latch = new CountDownLatch(sites.size());
+
             for (Site configSite : sites) {
-                Optional<searchengine.model.Site> dbSiteOptional = siteRepository.findByUrl(configSite.getUrl());
-
-                searchengine.model.Site site;
-
-                if (dbSiteOptional.isPresent()) {
-                    site = dbSiteOptional.get();
-                    siteRepository.delete(site);
-
-                    site = new searchengine.model.Site();
-                    site.setUrl(configSite.getUrl());
-                    site.setName(configSite.getName());
-                } else {
-                    site = new searchengine.model.Site();
-                    site.setUrl(configSite.getUrl());
-                    site.setName(configSite.getName());
+                // Удаляем старые данные (явно) в транзакции текущего потока
+                transactionRemoveAndCreateSite(configSite);
+                // берём только что созданную запись из БД
+                Optional<searchengine.model.Site> dbSiteOpt = siteRepository.findByUrl(configSite.getUrl());
+                if (dbSiteOpt.isEmpty()) {
+                    // Нечто пошло не так: пропускаем сайт
+                    latch.countDown();
+                    continue;
                 }
+                searchengine.model.Site savedSite = dbSiteOpt.get();
 
-                site.setStatus(Status.INDEXING);
-                site.setStatusTime(LocalDateTime.now());
-
-                final searchengine.model.Site savedSite = siteRepository.save(site);
-
-                WebCrawler webCrawler = new WebCrawler(savedSite, pageRepository, siteRepository, lemmaRepository, indexRepository);
-
+                TransactionTemplate txTemplate = new TransactionTemplate(transactionManager);
+                WebCrawler webCrawler = new WebCrawler(savedSite, pageRepository, siteRepository, lemmaRepository, indexRepository, txTemplate);
                 webCrawlers.put(savedSite.getUrl(), webCrawler);
 
                 executorService.submit(() -> {
                     try {
-                        webCrawler.crawl();
-
-                        savedSite.setStatus(Status.INDEXED);
-                        savedSite.setStatusTime(LocalDateTime.now());
-                        siteRepository.save(savedSite);
-
-                        log.info("Сайт {} успешно проиндексирован", savedSite.getUrl());
+                        webCrawler.crawl(); // внутри обновляет статус_time и статус site
+                        // если crawl завершился без установки FAILED
+                        if (savedSite.getStatus() != Status.FAILED) {
+                            savedSite.setStatus(Status.INDEXED);
+                            savedSite.setStatusTime(LocalDateTime.now());
+                            siteRepository.save(savedSite);
+                            log.info("Сайт {} успешно проиндексирован", savedSite.getUrl());
+                        }
                     } catch (Exception e) {
                         log.error("Ошибка при индексации сайта {}: {}", savedSite.getUrl(), e.getMessage(), e);
                         savedSite.setLastError(e.getMessage());
@@ -113,16 +113,44 @@ public class IndexingServiceImpl implements IndexingService {
                         siteRepository.save(savedSite);
                     } finally {
                         webCrawlers.remove(savedSite.getUrl());
-
+                        latch.countDown();
                     }
                 });
             }
 
+            // Ждём завершения всех задач (но не бесконечно)
+            executorService.shutdown();
+            boolean finished = latch.await(30, TimeUnit.MINUTES); // можно настроить
+            if (!finished) {
+                log.warn("Не все задачи индексации завершились в отведённое время");
+            }
         } catch (Exception e) {
             log.error("Ошибка при запуске индексации: {}", e.getMessage(), e);
             stopAllCrawlers();
             throw e;
+        } finally {
+            indexingInProgress.set(false);
         }
+    }
+
+    private void transactionRemoveAndCreateSite(Site configSite) {
+        TransactionTemplate tx = new TransactionTemplate(transactionManager);
+        tx.execute(status -> {
+            Optional<searchengine.model.Site> dbSiteOptional = siteRepository.findByUrl(configSite.getUrl());
+            if (dbSiteOptional.isPresent()) {
+                searchengine.model.Site existing = dbSiteOptional.get();
+                // Удаляем страницы явно (если в схеме нет каскада)
+                pageRepository.deleteBySite(existing);
+                siteRepository.delete(existing);
+            }
+            searchengine.model.Site site = new searchengine.model.Site();
+            site.setUrl(configSite.getUrl());
+            site.setName(configSite.getName());
+            site.setStatus(Status.INDEXING);
+            site.setStatusTime(LocalDateTime.now());
+            siteRepository.save(site);
+            return null;
+        });
     }
 
     @Override
@@ -141,12 +169,13 @@ public class IndexingServiceImpl implements IndexingService {
             site.setStatusTime(LocalDateTime.now());
             siteRepository.save(site);
         }
+        indexingInProgress.set(false);
         return true;
     }
 
     @Override
     public boolean indexPage(String url) throws Exception {
-        if (url == null || url.isEmpty()){
+        if (url == null || url.isEmpty()) {
             throw new Exception("URL страницы не указан");
         }
 
@@ -157,19 +186,17 @@ public class IndexingServiceImpl implements IndexingService {
                 .filter(site -> siteUrl.startsWith(site.getUrl()))
                 .findFirst();
 
-        if (configSiteOptional.isEmpty()){
+        if (configSiteOptional.isEmpty()) {
             throw new Exception("Данная страница находится за пределами сайтов, указанных в конфигурационном файле");
-
         }
 
         Site configSite = configSiteOptional.get();
         Optional<searchengine.model.Site> dbSiteOptional = siteRepository.findByUrl(configSite.getUrl());
 
-
         searchengine.model.Site site;
         boolean isNewSite = false;
 
-        if(dbSiteOptional.isPresent()){
+        if (dbSiteOptional.isPresent()) {
             site = dbSiteOptional.get();
         } else {
             site = new searchengine.model.Site();
@@ -183,40 +210,36 @@ public class IndexingServiceImpl implements IndexingService {
 
         Optional<Page> pageOptional = pageRepository.findBySiteAndPath(site, pagePath);
 
-        if (pageOptional.isPresent()){
-            Page page = pageOptional.get();
-            pageRepository.delete(page);
-        }
+        pageOptional.ifPresent(pageRepository::delete);
 
         try {
-            WebCrawler singlePageCrawler = new WebCrawler(site,pageRepository,siteRepository,lemmaRepository,indexRepository);
+            TransactionTemplate txTemplate = new TransactionTemplate(transactionManager);
+            WebCrawler singlePageCrawler = new WebCrawler(site, pageRepository, siteRepository, lemmaRepository, indexRepository, txTemplate);
 
             boolean success = singlePageCrawler.crawlSinglePage(url);
 
             if (!success && isNewSite) {
                 siteRepository.delete(site);
             }
-            return  success;
-        } catch (Exception e){
+            return success;
+        } catch (Exception e) {
             log.error("Ошибка при индексации страницы {}: {}", url, e.getMessage(), e);
 
-            if(isNewSite){
+            if (isNewSite) {
                 siteRepository.delete(site);
             }
             throw new Exception("Ошибка при индексации страницы: " + e.getMessage());
-
         }
-
     }
 
-    private void stopAllCrawlers(){
+    private void stopAllCrawlers() {
         log.info("Остановка всех краулеров");
 
-        if (executorService != null){
+        if (executorService != null) {
             executorService.shutdownNow();
         }
 
-        for (WebCrawler crawler: webCrawlers.values()){
+        for (WebCrawler crawler : webCrawlers.values()) {
             crawler.stop();
         }
 
@@ -224,33 +247,32 @@ public class IndexingServiceImpl implements IndexingService {
         indexingInProgress.set(false);
     }
 
-    private  String extractSiteUrl(String url){
-        if(url == null || url.isEmpty()){
+    private String extractSiteUrl(String url) {
+        if (url == null || url.isEmpty()) {
             return "";
         }
-        try{
+        try {
             java.net.URL parsedUrl = new java.net.URL(url);
             return parsedUrl.getProtocol() + "://" + parsedUrl.getHost();
-        } catch (Exception e){
+        } catch (Exception e) {
             return "";
         }
     }
 
-    private  String extractPagePath(String url){
-        if(url == null || url.isEmpty()){
+    private String extractPagePath(String url) {
+        if (url == null || url.isEmpty()) {
             return "";
         }
-        try{
+        try {
             java.net.URL parsedUrl = new java.net.URL(url);
             String path = parsedUrl.getPath();
-            return path.isEmpty() ?  "/" : path;
-        } catch (Exception e){
+            return path.isEmpty() ? "/" : path;
+        } catch (Exception e) {
             return "";
         }
     }
-
-
 }
+
 
 
 
