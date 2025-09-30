@@ -1,60 +1,58 @@
+
+
 package searchengine.utils;
 
 import lombok.extern.slf4j.Slf4j;
 import org.jsoup.Connection;
-import org.springframework.dao.DataIntegrityViolationException;
-import org.springframework.transaction.support.TransactionTemplate;
-import searchengine.model.Page;
-import searchengine.model.Site;
-import searchengine.model.Status;
-import searchengine.repository.IndexRepository;
-import searchengine.repository.LemmaRepository;
-import searchengine.repository.PageRepository;
-import searchengine.repository.SiteRepository;
-
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
 import org.jsoup.select.Elements;
-
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.transaction.support.TransactionTemplate;
+import searchengine.config.CrawlerConfig;
+import searchengine.model.*;
+import searchengine.repository.*;
+import searchengine.services.LemmaFinder;
 
 import java.io.IOException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.time.LocalDateTime;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Optional;
+import java.util.*;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.RecursiveAction;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 @Slf4j
 public class WebCrawler {
-    private static final int SLEEP_TIME_MS = 1000;
-    private static final String USER_AGENT = "HeliontSearchBot/1.0";
-    private static final String REFERRER = "http://www.google.com";
 
-    private final searchengine.model.Site site;
+    private final Site site;
     private final PageRepository pageRepository;
     private final SiteRepository siteRepository;
     private final LemmaRepository lemmaRepository;
     private final IndexRepository indexRepository;
+    private final LemmaFinder lemmaFinder;
+    private final CrawlerConfig crawlerConfig;
     private final AtomicBoolean stopFlag = new AtomicBoolean(false);
     private final ForkJoinPool forkJoinPool;
     private final TransactionTemplate txTemplate;
 
-    public WebCrawler(searchengine.model.Site site,
+    public WebCrawler(Site site,
                       PageRepository pageRepository,
                       SiteRepository siteRepository,
                       LemmaRepository lemmaRepository,
                       IndexRepository indexRepository,
+                      LemmaFinder lemmaFinder,
+                      CrawlerConfig crawlerConfig,
                       TransactionTemplate txTemplate) {
         this.site = site;
         this.pageRepository = pageRepository;
         this.siteRepository = siteRepository;
         this.lemmaRepository = lemmaRepository;
         this.indexRepository = indexRepository;
+        this.lemmaFinder = lemmaFinder;
+        this.crawlerConfig = crawlerConfig;
         this.forkJoinPool = new ForkJoinPool();
         this.txTemplate = txTemplate;
     }
@@ -69,9 +67,9 @@ public class WebCrawler {
         try {
             String startUrl = site.getUrl();
 
-            // Проверяем доступность сайта
-            Document rootDoc = fetchPageAndStatus(startUrl).getDoc();
-            if (rootDoc == null) {
+
+            FetchResult rootFetch = fetchPageAndStatus(startUrl);
+            if (rootFetch.getDoc() == null) {
                 throw new IOException("Сайт недоступен: " + startUrl);
             }
 
@@ -79,8 +77,8 @@ public class WebCrawler {
             forkJoinPool.invoke(task);
 
             if (!stopFlag.get()) {
-                // статус ставится в IndexingServiceImpl после успешного завершения
                 log.info("Crawl finished for site {}", site.getUrl());
+                site.setStatus(Status.INDEXED);
             } else {
                 site.setStatus(Status.FAILED);
                 site.setLastError("Индексация остановлена пользователем");
@@ -100,21 +98,22 @@ public class WebCrawler {
         try {
             String path = extractPath(url);
 
-            // удаляем старую страницу (если есть)
+
             txTemplate.execute(s -> {
-                Optional<Page> existingPage = pageRepository.findBySiteAndPath(site, path);
-                existingPage.ifPresent(pageRepository::delete);
+                pageRepository.findBySiteAndPath(site, path).ifPresent(page -> {
+                    indexRepository.deleteAll(indexRepository.findByPage(page));
+                    pageRepository.delete(page);
+                });
                 return null;
             });
 
             FetchResult fetchResult = fetchPageAndStatus(url);
-            if (fetchResult.getDoc() == null) {
-                // сохраним запись с кодом ошибки (если нужно) или вернём false
+            if (fetchResult.getDoc() == null || fetchResult.getStatusCode() >= 400) {
                 savePageSafely(path, null, fetchResult.getStatusCode());
                 return false;
             }
 
-            savePageSafely(path, fetchResult.getDoc(), fetchResult.getStatusCode());
+            savePageAndIndex(path, fetchResult.getDoc(), fetchResult.getStatusCode());
             return true;
         } catch (Exception e) {
             log.error("Ошибка при индексации страницы {}: {}", url, e.getMessage(), e);
@@ -140,72 +139,71 @@ public class WebCrawler {
             try {
                 String path = extractPath(url);
 
-                // Быстрая проверка в БД внутри транзакции для предотвращения гонок.
-                Boolean already = txTemplate.execute(status -> pageRepository.findBySiteAndPath(site, path).isPresent());
+
+                Boolean already = txTemplate.execute(status ->
+                        pageRepository.findBySiteAndPath(site, path).isPresent());
                 if (Boolean.TRUE.equals(already)) {
                     return;
                 }
 
-                Thread.sleep(SLEEP_TIME_MS);
+                Thread.sleep(crawlerConfig.getDelayMs());
 
                 FetchResult result = fetchPageAndStatus(url);
                 if (result.getDoc() == null) {
                     log.warn("Не удалось получить документ для {} код {}", url, result.getStatusCode());
-                    // возможно сохранить запись с кодом ошибки
                     savePageSafely(path, null, result.getStatusCode());
                     return;
                 }
 
-                savePageSafely(path, result.getDoc(), result.getStatusCode());
+
+                if (result.getStatusCode() < 400) {
+                    savePageAndIndex(path, result.getDoc(), result.getStatusCode());
+                } else {
+                    savePageSafely(path, result.getDoc(), result.getStatusCode());
+                }
+
                 updateSiteStatusTime();
 
                 if (!stopFlag.get()) {
                     List<String> links = extractLinks(result.getDoc(), url);
-
                     List<PageCrawlerTask> subTasks = new ArrayList<>();
                     for (String link : links) {
                         subTasks.add(new PageCrawlerTask(link, url));
                     }
                     invokeAll(subTasks);
                 }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                log.info("Поток прерван для URL: {}", url);
             } catch (Exception e) {
                 log.error("Ошибка при обработке страницы {}: {}", url, e.getMessage(), e);
-                // если ошибка на корневой странице — считаем это критической
                 if (parentUrl == null) {
                     stopFlag.set(true);
                     throw new RuntimeException("Критическая ошибка при индексации: " + e.getMessage(), e);
                 }
-                // иначе продолжаем — мы уже логируем ошибку
             }
         }
     }
 
-    /**
-     * Возвращает объект с парой (Document, statusCode)
-     */
     private FetchResult fetchPageAndStatus(String url) {
         try {
-            Connection connection = Jsoup.connect(url)
-                    .userAgent(USER_AGENT)
-                    .referrer(REFERRER)
+            Connection.Response response = Jsoup.connect(url)
+                    .userAgent(crawlerConfig.getUserAgent())
+                    .referrer(crawlerConfig.getReferrer())
                     .timeout(10000)
                     .ignoreHttpErrors(true)
-                    .followRedirects(true);
+                    .followRedirects(true)
+                    .execute();
 
-            Connection.Response response = connection.execute();
             int statusCode = response.statusCode();
-            Document doc = null;
+            String contentType = response.contentType();
 
-            // Если тело есть и статус < 400 — парсим
-            if (response.hasHeader("Content-Type") && response.body() != null && statusCode < 400) {
-                doc = response.parse();
-            } else if (statusCode < 400) {
-                // Попробуем парсить всё равно
-                doc = response.parse();
-            } else {
-                log.warn("Получен HTTP-код {} для URL {}", statusCode, url);
+            if (statusCode >= 400 || contentType == null || !contentType.contains("text/html")) {
+                log.info("Пропуск {} (код: {}, content-type: {})", url, statusCode, contentType);
+                return new FetchResult(null, statusCode);
             }
 
+            Document doc = response.parse();
             return new FetchResult(doc, statusCode);
         } catch (IOException e) {
             log.error("Ошибка при загрузке страницы {}: {}", url, e.getMessage());
@@ -241,7 +239,7 @@ public class WebCrawler {
             return host != null &&
                     host.equals(baseUri.getHost()) &&
                     !link.contains("#") &&
-                    !link.matches("(?i).*(\\.(jpg|jpeg|png|gif|pdf|zip|rar|svg))$");
+                    !link.matches("(?i).*\\.(jpg|jpeg|png|gif|pdf|zip|rar|svg|webp|mp4|avi|doc|docx)$");
         } catch (URISyntaxException e) {
             return false;
         }
@@ -266,12 +264,62 @@ public class WebCrawler {
                 page.setCode(statusCode);
                 page.setContent(doc == null ? "" : doc.html());
                 pageRepository.save(page);
-                log.info("Сохранена страница: {}{}", site.getUrl(), path);
+                log.info("Сохранена страница (без индексации): {}{}", site.getUrl(), path);
             } catch (DataIntegrityViolationException ex) {
-                // Дубликат (UNIQUE constraint) — игнорируем
                 log.debug("Дубликат страницы (игнорируется): {}{}", site.getUrl(), path);
             } catch (Exception ex) {
                 log.error("Ошибка при сохранении страницы {}{}: {}", site.getUrl(), path, ex.getMessage(), ex);
+                throw ex;
+            }
+            return null;
+        });
+    }
+
+    private void savePageAndIndex(String path, Document doc, int statusCode) {
+        txTemplate.execute(status -> {
+            try {
+                // Сохраняем страницу
+                Page page = new Page();
+                page.setSite(site);
+                page.setPath(path);
+                page.setCode(statusCode);
+                page.setContent(doc.html());
+                page = pageRepository.save(page);
+                log.info("Сохранена страница: {}{}", site.getUrl(), path);
+
+                // Извлекаем и индексируем леммы
+                String text = lemmaFinder.cleanHtml(doc.html());
+                Map<String, Integer> lemmas = lemmaFinder.collectLemmas(text);
+
+                for (Map.Entry<String, Integer> entry : lemmas.entrySet()) {
+                    String lemmaText = entry.getKey();
+                    Integer count = entry.getValue();
+
+                    Lemma lemma = lemmaRepository.findBySiteAndLemma(site, lemmaText)
+                            .orElseGet(() -> {
+                                Lemma newLemma = new Lemma();
+                                newLemma.setSite(site);
+                                newLemma.setLemma(lemmaText);
+                                newLemma.setFrequency(0);
+                                return newLemma;
+                            });
+
+                    lemma.setFrequency(lemma.getFrequency() + 1);
+                    lemma = lemmaRepository.save(lemma);
+
+                    Index index = new Index();
+                    index.setPage(page);
+                    index.setLemma(lemma);
+                    index.setRank(count.floatValue());
+                    indexRepository.save(index);
+                }
+
+                log.info("Проиндексировано {} лемм для страницы {}{}", lemmas.size(), site.getUrl(), path);
+
+            } catch (DataIntegrityViolationException ex) {
+                log.debug("Дубликат страницы (игнорируется): {}{}", site.getUrl(), path);
+            } catch (Exception ex) {
+                log.error("Ошибка при сохранении и индексации страницы {}{}: {}", site.getUrl(), path, ex.getMessage(), ex);
                 throw ex;
             }
             return null;
@@ -295,7 +343,12 @@ public class WebCrawler {
             this.statusCode = statusCode;
         }
 
-        public Document getDoc() { return doc; }
-        public int getStatusCode() { return statusCode; }
+        public Document getDoc() {
+            return doc;
+        }
+
+        public int getStatusCode() {
+            return statusCode;
+        }
     }
 }

@@ -6,6 +6,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
+import searchengine.config.CrawlerConfig;
 import searchengine.config.Site;
 import searchengine.config.SitesList;
 import searchengine.model.Page;
@@ -31,6 +32,8 @@ public class IndexingServiceImpl implements IndexingService {
     private final LemmaRepository lemmaRepository;
     private final IndexRepository indexRepository;
     private final SitesList sitesList;
+    private final LemmaFinder lemmaFinder;
+    private final CrawlerConfig crawlerConfig;
     private final PlatformTransactionManager transactionManager;
 
     private final AtomicBoolean indexingInProgress = new AtomicBoolean(false);
@@ -43,12 +46,16 @@ public class IndexingServiceImpl implements IndexingService {
                                LemmaRepository lemmaRepository,
                                IndexRepository indexRepository,
                                SitesList sitesList,
+                               LemmaFinder lemmaFinder,
+                               CrawlerConfig crawlerConfig,
                                PlatformTransactionManager transactionManager) {
         this.siteRepository = siteRepository;
         this.pageRepository = pageRepository;
         this.lemmaRepository = lemmaRepository;
         this.indexRepository = indexRepository;
         this.sitesList = sitesList;
+        this.lemmaFinder = lemmaFinder;
+        this.crawlerConfig = crawlerConfig;
         this.transactionManager = transactionManager;
     }
 
@@ -57,7 +64,6 @@ public class IndexingServiceImpl implements IndexingService {
         if (indexingInProgress.get()) {
             return true;
         }
-        // existsByStatus - эффективнее, чем загружать список
         return siteRepository.existsByStatus(Status.INDEXING);
     }
 
@@ -80,25 +86,30 @@ public class IndexingServiceImpl implements IndexingService {
             CountDownLatch latch = new CountDownLatch(sites.size());
 
             for (Site configSite : sites) {
-                // Удаляем старые данные (явно) в транзакции текущего потока
                 transactionRemoveAndCreateSite(configSite);
-                // берём только что созданную запись из БД
                 Optional<searchengine.model.Site> dbSiteOpt = siteRepository.findByUrl(configSite.getUrl());
                 if (dbSiteOpt.isEmpty()) {
-                    // Нечто пошло не так: пропускаем сайт
                     latch.countDown();
                     continue;
                 }
                 searchengine.model.Site savedSite = dbSiteOpt.get();
 
                 TransactionTemplate txTemplate = new TransactionTemplate(transactionManager);
-                WebCrawler webCrawler = new WebCrawler(savedSite, pageRepository, siteRepository, lemmaRepository, indexRepository, txTemplate);
+                WebCrawler webCrawler = new WebCrawler(
+                        savedSite,
+                        pageRepository,
+                        siteRepository,
+                        lemmaRepository,
+                        indexRepository,
+                        lemmaFinder,
+                        crawlerConfig,
+                        txTemplate
+                );
                 webCrawlers.put(savedSite.getUrl(), webCrawler);
 
                 executorService.submit(() -> {
                     try {
-                        webCrawler.crawl(); // внутри обновляет статус_time и статус site
-                        // если crawl завершился без установки FAILED
+                        webCrawler.crawl();
                         if (savedSite.getStatus() != Status.FAILED) {
                             savedSite.setStatus(Status.INDEXED);
                             savedSite.setStatusTime(LocalDateTime.now());
@@ -118,9 +129,8 @@ public class IndexingServiceImpl implements IndexingService {
                 });
             }
 
-            // Ждём завершения всех задач (но не бесконечно)
             executorService.shutdown();
-            boolean finished = latch.await(30, TimeUnit.MINUTES); // можно настроить
+            boolean finished = latch.await(30, TimeUnit.MINUTES);
             if (!finished) {
                 log.warn("Не все задачи индексации завершились в отведённое время");
             }
@@ -139,7 +149,6 @@ public class IndexingServiceImpl implements IndexingService {
             Optional<searchengine.model.Site> dbSiteOptional = siteRepository.findByUrl(configSite.getUrl());
             if (dbSiteOptional.isPresent()) {
                 searchengine.model.Site existing = dbSiteOptional.get();
-                // Удаляем страницы явно (если в схеме нет каскада)
                 pageRepository.deleteBySite(existing);
                 siteRepository.delete(existing);
             }
@@ -208,13 +217,18 @@ public class IndexingServiceImpl implements IndexingService {
             isNewSite = true;
         }
 
-        Optional<Page> pageOptional = pageRepository.findBySiteAndPath(site, pagePath);
-
-        pageOptional.ifPresent(pageRepository::delete);
-
         try {
             TransactionTemplate txTemplate = new TransactionTemplate(transactionManager);
-            WebCrawler singlePageCrawler = new WebCrawler(site, pageRepository, siteRepository, lemmaRepository, indexRepository, txTemplate);
+            WebCrawler singlePageCrawler = new WebCrawler(
+                    site,
+                    pageRepository,
+                    siteRepository,
+                    lemmaRepository,
+                    indexRepository,
+                    lemmaFinder,
+                    crawlerConfig,
+                    txTemplate
+            );
 
             boolean success = singlePageCrawler.crawlSinglePage(url);
 
@@ -272,7 +286,6 @@ public class IndexingServiceImpl implements IndexingService {
         }
     }
 }
-
 
 
 

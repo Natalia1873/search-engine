@@ -19,21 +19,17 @@ public class Page {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Integer id;
 
-    @ManyToOne
+    @ManyToOne(fetch = FetchType.LAZY)
     @JoinColumn(name="site_id", nullable = false)
     private Site site;
 
-    @Column(name="path", columnDefinition = "VARCHAR(500)", nullable = false)
+    @Column(name="path", columnDefinition = "TEXT", nullable = false)
     private String path;
 
     @Column(nullable = false)
     private Integer code;
 
-    @Column(columnDefinition = "MEDIUMTEXT", nullable = false)
+    @Lob
+    @Column(columnDefinition = "LONGTEXT", nullable = false)
     private String content;
-
-    @OneToMany(mappedBy = "page", cascade = CascadeType.ALL)
-    @ToString.Exclude
-    @EqualsAndHashCode.Exclude
-    private List<Index> indexList = new ArrayList<>();
 }

@@ -30,3 +30,6 @@ spring:
     show-sql: true
     defer-datasource-initialization: true
   sql.init.mode: always
+
+search:
+  max-lemma-percent: 0.8
